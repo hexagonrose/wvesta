@@ -1,0 +1,134 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+vesta_exe="${WVESTA_EXE:-/mnt/c/Users/전해관/Downloads/VESTA-win64/VESTA-win64/VESTA.exe}"
+vesta_dir="${vesta_exe%/*}"
+cache_dir="${WVESTA_CACHE_DIR:-/mnt/c/Users/전해관/AppData/Local/Temp/wvesta}"
+user_style="${WVESTA_USER_STYLE:-/mnt/c/Users/전해관/AppData/Roaming/VESTA/style/default.ini}"
+
+if [[ ! -f "$vesta_exe" ]]; then
+  echo "Windows VESTA not found: $vesta_exe" >&2
+  exit 1
+fi
+
+mkdir -p "$cache_dir"
+
+del_bonds=()
+positional=()
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --del_bond)
+      shift
+      if [[ $# -lt 1 || ! "$1" =~ ^[A-Za-z][A-Za-z]?[0-9]*-[A-Za-z][A-Za-z]?[0-9]*$ ]]; then
+        echo "Usage: wvesta --del_bond A-B FILE" >&2
+        exit 2
+      fi
+      while [[ $# -gt 0 && "$1" =~ ^[A-Za-z][A-Za-z]?[0-9]*-[A-Za-z][A-Za-z]?[0-9]*$ ]]; do
+        del_bonds+=("$1")
+        shift
+      done
+      ;;
+    --del_bond=*)
+      bond="${1#--del_bond=}"
+      if [[ "$bond" != *-* ]]; then
+        echo "Usage: wvesta --del_bond A-B FILE" >&2
+        exit 2
+      fi
+      del_bonds+=("$bond")
+      shift
+      ;;
+    *)
+      positional+=("$1")
+      shift
+      ;;
+  esac
+done
+
+args=()
+for arg in "${positional[@]}"; do
+  if [[ -e "$arg" ]]; then
+    if [[ "$arg" == /mnt/[a-zA-Z]/* ]]; then
+      args+=("$(wslpath -w "$arg")")
+    else
+      cached="$cache_dir/$(basename "$arg")"
+      cp "$arg" "$cached"
+      args+=("$(wslpath -w "$cached")")
+    fi
+  else
+    args+=("$arg")
+  fi
+done
+
+patch_style() {
+  local src="$1"
+  local dst="$2"
+  local del_list
+  del_list="$(IFS='|'; printf '%s' "${del_bonds[*]}")"
+  awk -v del="$del_list" '
+    { sub(/\r$/, "") }
+    BEGIN {
+      n = split(del, specs, /\|/)
+      for (i = 1; i <= n; i++) {
+        split(specs[i], atoms, /-/)
+        deleted[tolower(atoms[1]) SUBSEP tolower(atoms[2])] = 1
+        deleted[tolower(atoms[2]) SUBSEP tolower(atoms[1])] = 1
+      }
+    }
+    $1 == "SBOND" {
+      in_sbond = 1
+      bond_id = 0
+      print
+      next
+    }
+    in_sbond && NF == 4 && $1 == "0" && $2 == "0" && $3 == "0" && $4 == "0" {
+      in_sbond = 0
+      print
+      next
+    }
+    in_sbond && NF >= 10 {
+      if (deleted[tolower($2) SUBSEP tolower($3)]) {
+        next
+      }
+      bond_id++
+      printf "%3d %5s %5s %10s %10s  %s  %s  %s  %s  %s\n", bond_id, $2, $3, $4, $5, $6, $7, $8, $9, $10
+      next
+    }
+    { print }
+  ' "$src" > "$dst"
+}
+
+run_dir="$vesta_dir"
+restore_user_style=0
+restore_backup=''
+if [[ "${#del_bonds[@]}" -gt 0 ]]; then
+  run_dir="$cache_dir/VESTA-win64"
+  if [[ ! -f "$run_dir/VESTA.exe" ]]; then
+    mkdir -p "$run_dir"
+    cp -a "$vesta_dir/." "$run_dir/"
+  fi
+
+  patch_style "$vesta_dir/style.ini" "$run_dir/style.ini"
+  patch_style "$vesta_dir/style/default.ini" "$run_dir/style/default.ini"
+  if [[ -f "$user_style" ]]; then
+    restore_backup="$cache_dir/default.ini.restore.$$"
+    cp "$user_style" "$restore_backup"
+    cp "$user_style" "$cache_dir/default.ini.backup"
+    patch_style "$user_style" "$user_style.tmp"
+    mv "$user_style.tmp" "$user_style"
+    restore_user_style=1
+  fi
+fi
+
+(
+  cd "$run_dir"
+  ./VESTA.exe "${args[@]}" >/dev/null 2>&1 &
+)
+
+if [[ "$restore_user_style" -eq 1 ]]; then
+  sleep 3
+  while cmd.exe /C tasklist /FI "IMAGENAME eq VESTA.exe" 2>/dev/null | rg -q 'VESTA.exe'; do
+    sleep 2
+  done
+  cp "$restore_backup" "$user_style"
+  rm -f "$restore_backup"
+fi
