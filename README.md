@@ -22,11 +22,17 @@ export WVESTA_CACHE_DIR='/mnt/c/Users/<name>/AppData/Local/Temp/wvesta'
 
 ```bash
 wvesta POSCAR
+wvesta --view a POSCAR
+wvesta --supercell 2x2x1 POSCAR
 wvesta --del_bond La-O POSCAR
-wvesta --del_bond La-O Sr-O POSCAR
+wvesta --view b --supercell 2 2 1 --del_bond La-O Sr-O POSCAR
 ```
 
 `--del_bond` temporarily removes matching entries from VESTA's bond style settings while VESTA is running, then restores the original user style file after VESTA exits. Keep the terminal open until VESTA closes so the restore step can run.
+
+`--view` accepts `a`, `b`, `c`, and signed variants such as `-a`. It opens the file with a preset VESTA rotation command, assuming VESTA's default orientation is along `c`.
+
+`--supercell` accepts `NxMxK` or three positive integers. It writes a temporary `.vesta` file in the cache directory with the drawing boundary set to `0..N`, `0..M`, and `0..K`; the original structure is not changed.
 
 WSL files are copied to a Windows temp folder before opening, because Windows VESTA may not reliably open `\\wsl.localhost\...` paths directly.
 

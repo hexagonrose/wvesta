@@ -14,9 +14,45 @@ fi
 mkdir -p "$cache_dir"
 
 del_bonds=()
+view_axis=''
+supercell=''
 positional=()
 while [[ $# -gt 0 ]]; do
   case "$1" in
+    --supercell|--sc)
+      shift
+      if [[ $# -ge 3 && "$1" =~ ^[1-9][0-9]*$ && "$2" =~ ^[1-9][0-9]*$ && "$3" =~ ^[1-9][0-9]*$ ]]; then
+        supercell="$1x$2x$3"
+        shift 3
+      elif [[ $# -ge 1 ]]; then
+        supercell="$1"
+        shift
+      else
+        echo "Usage: wvesta --supercell 2x2x1 FILE" >&2
+        exit 2
+      fi
+      ;;
+    --supercell=*|--sc=*)
+      supercell="${1#*=}"
+      shift
+      ;;
+    --view|--view-axis|--view_axis)
+      shift
+      if [[ $# -lt 1 || ! "$1" =~ ^[+-]?[abc]$ ]]; then
+        echo "Usage: wvesta --view a FILE" >&2
+        exit 2
+      fi
+      view_axis="$1"
+      shift
+      ;;
+    --view=*|--view-axis=*|--view_axis=*)
+      view_axis="${1#*=}"
+      if [[ ! "$view_axis" =~ ^[+-]?[abc]$ ]]; then
+        echo "Usage: wvesta --view a FILE" >&2
+        exit 2
+      fi
+      shift
+      ;;
     --del_bond)
       shift
       if [[ $# -lt 1 || ! "$1" =~ ^[A-Za-z][A-Za-z]?[0-9]*-[A-Za-z][A-Za-z]?[0-9]*$ ]]; then
@@ -44,20 +80,118 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-args=()
+if [[ "$supercell" != '' ]]; then
+  supercell="${supercell//X/x}"
+  supercell="${supercell//,/x}"
+  if [[ ! "$supercell" =~ ^[1-9][0-9]*x[1-9][0-9]*x[1-9][0-9]*$ ]]; then
+    echo "Usage: wvesta --supercell 2x2x1 FILE" >&2
+    exit 2
+  fi
+  IFS=x read -r supercell_nx supercell_ny supercell_nz <<< "$supercell"
+fi
+
+patch_boundary() {
+  local src="$1"
+  local dst="$2"
+  local nx="$3"
+  local ny="$4"
+  local nz="$5"
+  awk -v nx="$nx" -v ny="$ny" -v nz="$nz" '
+    { sub(/\r$/, "") }
+    $1 == "BOUND" {
+      found = 1
+      print
+      getline
+      printf "       0        %d         0        %d         0        %d\n", nx, ny, nz
+      next
+    }
+    { print }
+    END {
+      if (!found) {
+        print "Unsupported VESTA output: missing BOUND section" > "/dev/stderr"
+        exit 2
+      }
+    }
+  ' "$src" > "$dst"
+}
+
+convert_to_vesta() {
+  local input_win="$1"
+  local output_win="$2"
+  local output_path="$3"
+  local status
+
+  (
+    cd "$vesta_dir"
+    set +e
+    ./VESTA.exe -nogui -i "$input_win" -o "$output_win" >/dev/null 2>&1
+    status=$?
+    set -e
+    if [[ "$status" -ne 0 && ! -s "$output_path" ]]; then
+      exit "$status"
+    fi
+  )
+}
+
+converted_args=()
 for arg in "${positional[@]}"; do
   if [[ -e "$arg" ]]; then
-    if [[ "$arg" == /mnt/[a-zA-Z]/* ]]; then
-      args+=("$(wslpath -w "$arg")")
+    if [[ "$supercell" != '' ]]; then
+      cached_input="$cache_dir/$(basename "$arg")"
+      cached_vesta="$cache_dir/$(basename "$arg").boundary_${supercell}.vesta"
+      cached_tmp="$cache_dir/$(basename "$arg").boundary_${supercell}.tmp.vesta"
+      if [[ "$arg" == /mnt/[a-zA-Z]/* ]]; then
+        input_win="$(wslpath -w "$arg")"
+      else
+        cp "$arg" "$cached_input"
+        input_win="$(wslpath -w "$cached_input")"
+      fi
+      convert_to_vesta "$input_win" "$(wslpath -w "$cached_tmp")" "$cached_tmp"
+      patch_boundary "$cached_tmp" "$cached_vesta" "$supercell_nx" "$supercell_ny" "$supercell_nz"
+      converted_args+=("$(wslpath -w "$cached_vesta")")
+    elif [[ "$arg" == /mnt/[a-zA-Z]/* ]]; then
+      converted_args+=("$(wslpath -w "$arg")")
     else
       cached="$cache_dir/$(basename "$arg")"
       cp "$arg" "$cached"
-      args+=("$(wslpath -w "$cached")")
+      converted_args+=("$(wslpath -w "$cached")")
     fi
   else
-    args+=("$arg")
+    converted_args+=("$arg")
   fi
 done
+
+append_view_args() {
+  case "$view_axis" in
+    a|+a)
+      args+=("-rotate_y" "-90" "-flush")
+      ;;
+    -a)
+      args+=("-rotate_y" "90" "-flush")
+      ;;
+    b|+b)
+      args+=("-rotate_x" "90" "-flush")
+      ;;
+    -b)
+      args+=("-rotate_x" "-90" "-flush")
+      ;;
+    c|+c|'')
+      ;;
+    -c)
+      args+=("-rotate_y" "180" "-flush")
+      ;;
+  esac
+}
+
+args=()
+if [[ "$view_axis" == '' ]]; then
+  args=("${converted_args[@]}")
+else
+  for arg in "${converted_args[@]}"; do
+    args+=("-open" "$arg")
+    append_view_args
+  done
+fi
 
 patch_style() {
   local src="$1"
