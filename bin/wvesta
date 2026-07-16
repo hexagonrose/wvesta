@@ -6,6 +6,50 @@ vesta_dir="${vesta_exe%/*}"
 cache_dir="${WVESTA_CACHE_DIR:-/mnt/c/Users/전해관/AppData/Local/Temp/wvesta}"
 user_style="${WVESTA_USER_STYLE:-/mnt/c/Users/전해관/AppData/Roaming/VESTA/style/default.ini}"
 
+print_usage() {
+  cat <<'EOF'
+Usage:
+  wvesta [OPTIONS] FILE...
+
+Options:
+  -h, --help
+      Show this help message.
+
+  --view AXIS
+  --view=AXIS
+  --view-axis AXIS
+  --view_axis AXIS
+      Open with a preset view. AXIS may be a, b, c, -a, -b, or -c.
+
+  --supercell NxMxK
+  --supercell N M K
+  --sc NxMxK
+      Set VESTA drawing boundary to 0..N, 0..M, and 0..K using a
+      temporary .vesta file. The original structure file is not changed.
+
+  --del_bond A-B [C-D ...]
+  --del_bond=A-B
+      Temporarily remove matching bond style entries while VESTA is open,
+      then restore the original user style after VESTA exits.
+
+Examples:
+  wvesta POSCAR
+  wvesta --view -b POSCAR
+  wvesta --supercell 2x2x1 POSCAR
+  wvesta --del_bond La-O Bi-O POSCAR
+  wvesta --view a --supercell 2 2 1 --del_bond La-O POSCAR
+EOF
+}
+
+for arg in "$@"; do
+  case "$arg" in
+    -h|--help)
+      print_usage
+      exit 0
+      ;;
+  esac
+done
+
 if [[ ! -f "$vesta_exe" ]]; then
   echo "Windows VESTA not found: $vesta_exe" >&2
   exit 1
@@ -231,9 +275,69 @@ patch_style() {
   ' "$src" > "$dst"
 }
 
+restore_default_bonds() {
+  local defaults="$1"
+  local style="$2"
+  local tmp="$style.tmp"
+  awk '
+    FNR == NR {
+      sub(/\r$/, "")
+      if ($1 == "SBOND") {
+        in_defaults = 1
+      }
+      if (in_defaults) {
+        default_bonds[++n] = $0
+      }
+      if (in_defaults && NF == 4 && $1 == "0" && $2 == "0" && $3 == "0" && $4 == "0") {
+        in_defaults = 0
+      }
+      next
+    }
+    { sub(/\r$/, "") }
+    $1 == "SBOND" {
+      for (i = 1; i <= n; i++) {
+        print default_bonds[i]
+      }
+      in_style_bonds = 1
+      next
+    }
+    in_style_bonds && NF == 4 && $1 == "0" && $2 == "0" && $3 == "0" && $4 == "0" {
+      in_style_bonds = 0
+      next
+    }
+    !in_style_bonds { print }
+  ' "$defaults" "$style" > "$tmp"
+  if cmp -s "$tmp" "$style"; then
+    rm -f "$tmp"
+  else
+    mv "$tmp" "$style"
+  fi
+}
+
 run_dir="$vesta_dir"
 restore_user_style=0
-restore_backup=''
+restore_backup="$cache_dir/default.ini.restore"
+legacy_restore_backup="$cache_dir/default.ini.backup"
+restore_style() {
+  if [[ "$restore_user_style" -eq 1 && -n "$restore_backup" && -f "$restore_backup" ]]; then
+    cp "$restore_backup" "$user_style"
+    rm -f "$restore_backup" "$legacy_restore_backup"
+    restore_user_style=0
+  fi
+}
+
+for backup in "$restore_backup" "$legacy_restore_backup"; do
+  if [[ -f "$backup" && -f "$user_style" ]]; then
+    cp "$backup" "$user_style"
+    rm -f "$restore_backup" "$legacy_restore_backup"
+    break
+  fi
+done
+
+if [[ "${#del_bonds[@]}" -eq 0 && -f "$user_style" ]]; then
+  restore_default_bonds "$vesta_dir/style/default.ini" "$user_style"
+fi
+
 if [[ "${#del_bonds[@]}" -gt 0 ]]; then
   run_dir="$cache_dir/VESTA-win64"
   if [[ ! -f "$run_dir/VESTA.exe" ]]; then
@@ -244,12 +348,11 @@ if [[ "${#del_bonds[@]}" -gt 0 ]]; then
   patch_style "$vesta_dir/style.ini" "$run_dir/style.ini"
   patch_style "$vesta_dir/style/default.ini" "$run_dir/style/default.ini"
   if [[ -f "$user_style" ]]; then
-    restore_backup="$cache_dir/default.ini.restore.$$"
     cp "$user_style" "$restore_backup"
-    cp "$user_style" "$cache_dir/default.ini.backup"
     patch_style "$user_style" "$user_style.tmp"
     mv "$user_style.tmp" "$user_style"
     restore_user_style=1
+    trap restore_style EXIT HUP INT TERM
   fi
 fi
 
@@ -260,9 +363,9 @@ fi
 
 if [[ "$restore_user_style" -eq 1 ]]; then
   sleep 3
-  while cmd.exe /C tasklist /FI "IMAGENAME eq VESTA.exe" 2>/dev/null | rg -q 'VESTA.exe'; do
+  while cmd.exe /C tasklist /FI "IMAGENAME eq VESTA.exe" 2>/dev/null | grep -q 'VESTA.exe'; do
     sleep 2
   done
-  cp "$restore_backup" "$user_style"
-  rm -f "$restore_backup"
+  restore_style
+  trap - EXIT HUP INT TERM
 fi
